@@ -610,6 +610,56 @@ def _per_index(node: exp.Expression, ctx: Ctx) -> Pred | None:
     return Pred(true=q_or(trues), false=q_or(falses))
 
 
+_COLUMNS_SCRIPT = (
+    "if (doc[params.a].size() == 0 || doc[params.b].size() == 0) { return false; } "
+    "def x = doc[params.a].value; def y = doc[params.b].value; int c; "
+    "if (x instanceof Number && y instanceof Number) { c = Double.compare(((Number) x).doubleValue(), "
+    "((Number) y).doubleValue()); } "
+    "else if (x instanceof Boolean && y instanceof Boolean) { c = Boolean.compare((Boolean) x, (Boolean) y); } "
+    "else if (x instanceof String || y instanceof String) { c = x.toString().compareTo(y.toString()); } "
+    "else { c = Long.compare(x.toInstant().toEpochMilli(), y.toInstant().toEpochMilli()); } "
+    "if (params.op == 'gt') { return c > 0; } if (params.op == 'gte') { return c >= 0; } "
+    "if (params.op == 'lt') { return c < 0; } if (params.op == 'lte') { return c <= 0; } "
+    "if (params.op == 'eq') { return c == 0; } return c != 0;")
+_COLUMN_OPS = {exp.GT: "gt", exp.GTE: "gte", exp.LT: "lt", exp.LTE: "lte", exp.EQ: "eq", exp.NEQ: "neq"}
+_NEGATED = {"gt": "lte", "gte": "lt", "lt": "gte", "lte": "gt", "eq": "neq", "neq": "eq"}
+_STRING_TYPES = ("VARCHAR", "TEXT", "STRING")
+
+
+def _script_cmp(a: Field, b: Field, op: str) -> dict:
+    return {"script": {"script": {"lang": "painless", "source": _COLUMNS_SCRIPT,
+                                  "params": {"a": _exact_field(a), "b": _exact_field(b), "op": op}}}}
+
+
+def _columns_compared(node: exp.Expression, fa: Field, fb: Field) -> Pred:
+    """(0.2.18) `a OP b` between two columns (dates, numbers, keywords, booleans): a painless script on both doc
+    values. SQL logic: TRUE where both are present and the comparison holds, FALSE where both are present and it does
+    not, NULL (neither) where one is missing; IS [NOT] DISTINCT FROM: two missing values are equal."""
+    both = q_and([q_exists(fa), q_exists(fb)])
+    if isinstance(node, (exp.NullSafeEQ, exp.NullSafeNEQ)):
+        none = q_and([q_not(q_exists(fa)), q_not(q_exists(fb))])
+        same = q_or([q_and([both, _script_cmp(fa, fb, "eq")]), none])
+        return Pred(true=same, false=q_not(same)) if isinstance(node, exp.NullSafeEQ) else \
+            Pred(true=q_not(same), false=same)
+    op = _COLUMN_OPS.get(type(node))
+    if op is None:
+        raise Untranslatable(node.sql())
+    return Pred(true=q_and([both, _script_cmp(fa, fb, op)]), false=q_and([both, _script_cmp(fa, fb, _NEGATED[op])]))
+
+
+def _named_column(node: exp.Expression, other: exp.Expression, ctx: Ctx) -> exp.Expression:
+    """(0.2.18) A single-quoted text that is exactly a column's name, compared with a date, number or boolean column,
+    is that column ('@timestamp_date' > REPORT_DATE_TIME_date): as a text it could never be one of that column's values.
+    Compared with a text column it stays a text."""
+    if not (isinstance(node, exp.Literal) and node.is_string):
+        return node
+    fo = ctx.field_of(other)
+    if fo is None or (fo.sql_type or "").upper() in _STRING_TYPES:
+        return node
+    named = exp.column(node.this, quoted=True)
+    return named if ctx.field_of(named) is not None else node
+
+
 def predicate(node: exp.Expression, ctx: Ctx) -> Pred:
     """Compile a WHERE-clause expression. Raises Untranslatable."""
     node = _strip(node)
@@ -663,7 +713,10 @@ def predicate(node: exp.Expression, ctx: Ctx) -> Pred:
     if isinstance(node, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.NullSafeEQ,
                          exp.NullSafeNEQ)):
         left, right = _strip(node.this), _strip(node.expression)
+        left, right = _named_column(left, right, ctx), _named_column(right, left, ctx)
         fl, fr = ctx.field_of(left), ctx.field_of(right)
+        if fl is not None and fr is not None:          # (0.2.18) column OP column: a script query
+            return _columns_compared(node, fl, fr)
         if fl is None and fr is not None:
             left, right, fl = right, left, fr
             flipped = True

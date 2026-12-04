@@ -1,5 +1,19 @@
 # Changes
 
+## 0.2.18 — 4 Dec 2026
+
+**Two columns compared, in WHERE and in CASE WHEN.** `SUM(CASE WHEN "@timestamp_date" > "REPORT_DATE_TIME_date" THEN 1
+ELSE 0 END)` failed with `Column "SUM(CASE WHEN ...)" does not exist`: a comparison between two columns could not be
+pushed down. It is now a script query run by OpenSearch on both values: `>`, `>=`, `<`, `<=`, `=`, `<>`/`!=` and `IS
+[NOT] DISTINCT FROM`, between two dates (date-only fields included), two numbers (long and double together), two
+keywords or two booleans; in WHERE (with AND, OR, NOT) and in CASE WHEN inside SUM, COUNT, AVG, MIN and MAX, grouped
+or not. SQL's NULL logic is kept: a row where one of the two is missing is neither counted as true nor as false
+(`IS NOT DISTINCT FROM`: two missing values are equal). A single-quoted text that is exactly a column's name, compared
+with a date, number or boolean column (`'@timestamp_date' > REPORT_DATE_TIME_date`), is read as that column: as a text
+it could never be one of its values; compared with a text column it stays a text. Checked on the lab OpenSearch 3.8
+(a temporary index): the 13 comparisons give the counts SQL gives, and the reported query, grouped by APPLICATION over
+one day, counts the late jobs per application. Tests: 131 offline (18 new).
+
 ## 0.2.17 — 19 Oct 2026
 
 **EXPLAIN shows the query on one line, with the values of its Jinja.** In SQL Lab, a query with Jinja variables
